@@ -1,4 +1,5 @@
 // EXPECT: leaked_blocks=0 leaked_bytes=0 double_free=0 invalid_free=0
+// ARGS: 4
 #include "test_common.h"
 #include <errno.h>
 #include <stdlib.h>

@@ -1,6 +1,7 @@
 #include "fmt.h"
 #include "types.h"
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -99,9 +100,12 @@ void w_flush(Writer *w) {
     ssize_t n = write(w->fd, w->buf + done, w->len - done);
 
     if (n < 0) {
-      if (errno == EINTR) {
+      if (errno == EINTR)
         continue;
-      }
     }
+
+    done += (size_t)n;
   }
+
+  w->len = 0;
 }
