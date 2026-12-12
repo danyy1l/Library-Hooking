@@ -1,0 +1,4 @@
+-Iinclude
+-std=gnu11
+-Wall
+-Wextra

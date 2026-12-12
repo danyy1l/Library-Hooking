@@ -1,5 +1,4 @@
 // EXPECT: leaked_blocks=3 leaked_bytes=1792 double_free=0 invalid_free=0
-#include "../types.h"
 #include "test_common.h"
 #include <stdlib.h>
 

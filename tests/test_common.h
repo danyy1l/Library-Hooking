@@ -1,6 +1,7 @@
 #ifndef TEST_COMMON_H
 #define TEST_COMMON_H
 
+#include "types.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>

@@ -1,38 +1,48 @@
 CC=gcc
-WARN=-Wall -Wextra -std=gnu99
+BUILD=build
+
+CPPFLAGS= -Iinclude
+WARN=-Wall -Wextra -std=gnu11
 
 SO_CFLAGS=$(WARN) -O2 -fPIC -pthread
-SO_LDFLAGS=-shared
-LDLIBS=-ldl -pthread
-TEST_CFLAGS=$(WARN) -O0 -g -fno-builtin-malloc -fno-builtin-free -pthread
+SO_LDFLAGS=-shared -pthread
+SO_LDLIBS=-ldl
 
-LIB = dl_hook.so
-EXE = main
-TESTS = test_no_leaks test_fixed_leaks test_double_free test_calloc test_realloc test_concurrency
-TEST_BINS = $(addprefix tests/,$(TESTS))
+TEST_CFLAGS=$(WARN) -O0 -g -pthread \
+						-fno-builtin-malloc -fno-builtin-free \
+						-fno-builtin-calloc -fno-builtin-realloc 
+
+SRCS=$(wildcard src/*.c)
+OBJS=$(patsubst src/%.c,$(BUILD)/obj/%.o, $(SRCS))
+HDRS=$(wildcard include/*.h)
+LIB = $(BUILD)/dl_hook.so
+
+TEST_SRCS = $(wildcard tests/*.c)
+TEST_BINS = $(patsubst tests/%.c,$(BUILD)/tests/%,$(TEST_SRCS))
 
 all: $(LIB) tests
 
-$(LIB): dl_hook.c types.h
-	$(CC) $(SO_CFLAGS) $(SO_LDFLAGS) -o $@ $< $(LDLIBS)
+$(LIB): $(OBJS)
+	$(CC) $(SO_LDFLAGS) -o $@ $^ $(SO_LDLIBS)
+
+$(BUILD)/obj/%.o: src/%.c $(HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(SO_CFLAGS) -c -o $@ $<
 
 tests: $(TEST_BINS)
 
-tests/%: tests/%.c types.h
-	$(CC) $(TEST_CFLAGS) -o $@ $<
+$(BUILD)/tests/%: tests/%.c tests/test_common.h $(HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(TEST_CFLAGS) -o $@ $<
+
+$(BUILD)/unit/test_fmt: unit/test_fmt.c src/fmt.c $(HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(TEST_CFLAGS) -o $@ unit/test_fmt.c src/fmt.c
 
 test: $(LIB) tests
-	LD_PRELOAD=./$(LIB) ./tests/test_no_leaks 1
-	LD_PRELOAD=./$(LIB) ./tests/test_no_leaks 1024
-
-$(EXE): main.c
-	$(CC) $(TEST_CFLAGS) -o $@ $<
-
-
-run: $(LIB) $(EXE)
-	LD_PRELOAD=./$(LIB) ./$(EXE)
+	./scripts/run_tests.sh $(LIB) $(BUILD)/tests
 
 clean:
-	-rm -f $(LIB) $(EXE) $(TEST_BINS)
+	-rm -rf $(BUILD)
 
-.PHONY=all test run clean
+.PHONY: all tests test clean
