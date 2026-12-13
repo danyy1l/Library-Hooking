@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/**********************************************************************/
+
 #define BOOTSTRAP_ALIGN _Alignof(max_align_t)
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~(size_t)((a) - 1))
 
@@ -33,6 +35,8 @@ static void *bootstrap_alloc(size_t size) {
   return buffer + start;
 }
 
+/************************************************************************/
+
 // Como static limita el scope al modulo, lo necesito para que la direccion de
 // malloc sea inaccesible desde fuera (asi fuerzo mi hooking)
 static void *(*p_malloc)(const size_t);
@@ -50,6 +54,14 @@ typedef struct {
 /* Static global array of 4096 positions */
 static MemBlock mem_blocks[KiB(4)];
 
+// RECURSION GUARD
+// calloc internally calls malloc. without a guard, each calloc call gets
+// stored twice in the register. MUST be thread local, in the contrary it would
+// malloc --> reads guard -> __tls_get_addr -> malloc -> reads guards
+static __thread int in_hook __attribute__((tls_model("initial-exec")));
+
+/************************************************************************/
+
 __attribute__((constructor)) static void init_pointers(void) {
   if (p_malloc == NULL)
     p_malloc = dlsym(RTLD_NEXT, "malloc");
@@ -66,6 +78,12 @@ void *malloc(size_t size) {
     return bootstrap_alloc(size);
   }
 
+  if (in_hook) {
+    return p_malloc(size);
+  }
+
+  in_hook = 1;
+
   void *p_return = p_malloc(size);
   if (p_return != NULL) {
     for (u64 i = 0; i < KiB(4); i++) {
@@ -79,6 +97,7 @@ void *malloc(size_t size) {
     // TODO: Handle better errors
     write(STDERR_FILENO, "ERROR\n", 6);
 
+  in_hook = 0;
   return p_return;
 }
 
@@ -94,6 +113,12 @@ void *calloc(size_t n, size_t bytes) {
     return bootstrap_alloc(n * bytes);
   }
 
+  if (in_hook) {
+    return p_calloc(n, bytes);
+  }
+
+  in_hook = 1;
+
   void *p_return = p_calloc(n, bytes);
   if (p_return != NULL) {
     for (u64 i = 0; i < KiB(4); i++) {
@@ -107,6 +132,7 @@ void *calloc(size_t n, size_t bytes) {
     // TODO: Handle better errors
     write(STDERR_FILENO, "ERROR\n", 6);
 
+  in_hook = 0;
   return p_return;
 }
 
@@ -119,6 +145,13 @@ void free(void *ptr) {
   /* dlsym patch: if the ptr belongs to the static memory, we do nothing */
   if (ptr >= (void *)buffer && ptr < (void *)(buffer + sizeof(buffer)))
     return;
+
+  if (in_hook) {
+    p_free(ptr);
+    return;
+  }
+
+  in_hook = 1;
 
   for (size_t i = 0; i < KiB(4); i++) {
     if (mem_blocks[i].mem_ptr == ptr) {
@@ -133,6 +166,8 @@ void free(void *ptr) {
     write(STDERR_FILENO, str, sizeof(str) - 1);
   }
   p_free(ptr);
+
+  in_hook = 0;
 }
 
 __attribute__((destructor)) static void exit_program(void) {
