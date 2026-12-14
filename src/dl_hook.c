@@ -35,20 +35,25 @@ static void *bootstrap_alloc(size_t size) {
   return buffer + start;
 }
 
-/************************************************************************/
+/**********************************************************************/
 
-// Como static limita el scope al modulo, lo necesito para que la direccion de
-// malloc sea inaccesible desde fuera (asi fuerzo mi hooking)
+// As static limits scope to the module, its needed for malloc's address
+// to be inaccessible from the outside (thus hooking is forced)
 static void *(*p_malloc)(const size_t);
 static void *(*p_calloc)(const size_t, const size_t);
-static void *(*p_free)(void *);
+static void (*p_free)(void *);
 
 // TODO: Improve this tracking strategy
+
+/* Enum to determine block state. Freed, live and empty blocks are
+ * differentiated */
+typedef enum { BLOCK_EMPTY = 0, BLOCK_LIVE, BLOCK_FREED } BlockState;
 
 /* Struct for memory tracking */
 typedef struct {
   void *mem_ptr;
   size_t mem_size;
+  BlockState state;
 } MemBlock;
 
 /* Static global array of 4096 positions */
@@ -59,6 +64,43 @@ static MemBlock mem_blocks[KiB(4)];
 // stored twice in the register. MUST be thread local, in the contrary it would
 // malloc --> reads guard -> __tls_get_addr -> malloc -> reads guards
 static __thread int in_hook __attribute__((tls_model("initial-exec")));
+
+// Invalid free counters. Read by destructor
+static u64 double_free_count = 0;
+static u64 invalid_free_count = 0;
+
+/************************************************************************/
+
+static void block_insert(void *ptr, size_t size) {
+  MemBlock *empty = NULL;
+  MemBlock *freed = NULL;
+
+  for (size_t i = 0; i < KiB(4); i++) {
+    MemBlock *b = &mem_blocks[i];
+
+    if (b->state != BLOCK_EMPTY && b->mem_ptr == ptr) {
+      /* libc reused freed address we can reactivate */
+      b->state = BLOCK_LIVE;
+      b->mem_size = size;
+      return;
+    }
+
+    if (b->state == BLOCK_EMPTY && empty == NULL) {
+      empty = b;
+    } else if (b->state == BLOCK_FREED && freed == NULL) {
+      freed = b;
+    }
+  }
+
+  MemBlock *slot = (empty != NULL) ? empty : freed;
+  if (slot == NULL) {
+    return; /* array is full */
+  }
+
+  slot->mem_ptr = ptr;
+  slot->mem_size = size;
+  slot->state = BLOCK_LIVE;
+}
 
 /************************************************************************/
 
@@ -86,13 +128,7 @@ void *malloc(size_t size) {
 
   void *p_return = p_malloc(size);
   if (p_return != NULL) {
-    for (u64 i = 0; i < KiB(4); i++) {
-      if (mem_blocks[i].mem_ptr == NULL) {
-        mem_blocks[i].mem_ptr = p_return;
-        mem_blocks[i].mem_size = size;
-        break;
-      }
-    }
+    block_insert(p_return, size);
   } else
     // TODO: Handle better errors
     write(STDERR_FILENO, "ERROR\n", 6);
@@ -121,13 +157,7 @@ void *calloc(size_t n, size_t bytes) {
 
   void *p_return = p_calloc(n, bytes);
   if (p_return != NULL) {
-    for (u64 i = 0; i < KiB(4); i++) {
-      if (mem_blocks[i].mem_ptr == NULL) {
-        mem_blocks[i].mem_ptr = p_return;
-        mem_blocks[i].mem_size = n * bytes;
-        break;
-      }
-    }
+    block_insert(p_return, n * bytes);
   } else
     // TODO: Handle better errors
     write(STDERR_FILENO, "ERROR\n", 6);
@@ -137,8 +167,6 @@ void *calloc(size_t n, size_t bytes) {
 }
 
 void free(void *ptr) {
-  _Bool freed = 0;
-
   if (ptr == NULL)
     return;
 
@@ -153,20 +181,33 @@ void free(void *ptr) {
 
   in_hook = 1;
 
+  MemBlock *b = NULL;
   for (size_t i = 0; i < KiB(4); i++) {
-    if (mem_blocks[i].mem_ptr == ptr) {
-      mem_blocks[i].mem_ptr = NULL;
-      freed = 1;
+    if (mem_blocks[i].state != BLOCK_EMPTY && mem_blocks[i].mem_ptr == ptr) {
+      b = &mem_blocks[i];
       break;
     }
   }
 
-  if (freed == 0) {
-    char str[] = "ERR: No such pointer!\n";
-    write(STDERR_FILENO, str, sizeof(str) - 1);
+  Writer w;
+  w_init(&w, STDERR_FILENO);
+  if (b == NULL) {
+    /* invalid free */
+    ++invalid_free_count;
+    w_str(&w, "Invalid free of: ");
+    w_hex(&w, (u64)(uintptr_t)(ptr));
+    w_str(&w, "\n");
+  } else if (b->state == BLOCK_FREED) {
+    ++double_free_count;
+    w_str(&w, "Double free of: ");
+    w_hex(&w, (u64)(uintptr_t)(b->mem_ptr));
+    w_str(&w, "\n");
+  } else {
+    b->state = BLOCK_FREED;
+    p_free(ptr);
   }
-  p_free(ptr);
 
+  w_flush(&w);
   in_hook = 0;
 }
 
@@ -176,12 +217,10 @@ __attribute__((destructor)) static void exit_program(void) {
 
   u64 leaked_blocks = 0;
   u64 leaked_bytes = 0;
-  u64 double_free = 0;
-  u64 invalid_free = 0;
 
   // LEAK SUMMARY: leaked_blocks=0 leaked_bytes=0 double_free=0 invalid_free=0
   for (size_t i = 0; i < KiB(4); i++) {
-    if (mem_blocks[i].mem_ptr != NULL) {
+    if (mem_blocks[i].state == BLOCK_LIVE) {
       ++leaked_blocks;
       leaked_bytes += mem_blocks[i].mem_size;
     }
@@ -192,12 +231,12 @@ __attribute__((destructor)) static void exit_program(void) {
   w_str(&w, " leaked_bytes=");
   w_dec(&w, leaked_bytes);
   w_str(&w, " double_free=");
-  w_dec(&w, double_free);
+  w_dec(&w, double_free_count);
   w_str(&w, " invalid_free=");
-  w_dec(&w, invalid_free);
+  w_dec(&w, invalid_free_count);
   w_str(&w, "\n");
 
-  if (leaked_blocks == 0 && double_free == 0 && invalid_free == 0) {
+  if (leaked_blocks == 0 && double_free_count == 0 && invalid_free_count == 0) {
     w_str(&w, "No leaks detected :)\n");
   }
 
