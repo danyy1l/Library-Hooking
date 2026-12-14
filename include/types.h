@@ -1,9 +1,7 @@
 /**
  * @file types.h
  * @author Danyyil Shykerynets
- * @brief Definición de tipos de datos globales
- * * Este archivo contiene los alias de tipos de tamaño fijo (stdint)
- * y las estructuras fundamentales compartidas entre el minero y el logger.
+ * @brief Global data types definitions
  * @version 1.0
  * @date 2026-02-09
  */
@@ -15,7 +13,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/** @name Tipos de datos enteros y flotantes
+/** @name Integer and floating point data types
  **@{*/
 typedef uint8_t u8;   /**< Entero sin signo 8 bit.  [0, 255] */
 typedef int32_t i32;  /**< Entero con signo 32 bit. [-2^31, 2^31 - 1] */
@@ -26,7 +24,7 @@ typedef float f32;    /**< Float 32 bit. 7 dig. precision */
 typedef double f64;   /**< Float 64 bit. 15 dig. precision */
 /**@}*/
 
-/** @name Tamaños de memoria */
+/** @name Memory sizes */
 /**@*/
 #define KiB(n) ((u64)(n) << 10) /**< KiloByte */
 #define MiB(n) ((u64)(n) << 20) /**< MegaByte */
