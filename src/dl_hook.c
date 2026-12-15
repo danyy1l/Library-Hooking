@@ -1,11 +1,44 @@
 /**
- *  Hooking de Librerías (LD_PRELOAD): Crear una librería dinámica (.so) que
- * secuestre llamadas a malloc() y free() en programas ajenos compilados para
- * rastrear fugas de memoria en tiempo real.
+ * @file dl_hook.c
+ * @brief Heap error detector loaded with LD_PRELOAD
+ *
+ * Interposes malloc, calloc, realloc and free in any dynamically linked
+ * program. Every allocation is recorded in a table (see table.h); when the
+ * program exits, a destructor reports the blocks that were never freed
+ *
+ * Errors detected:
+ *  - Memory leaks: blocks still live at exit.
+ *  - Double frees: free/realloc of a block that was already freed.
+ *  - Invalid frees: free/realloc of a pointer that was never allocated
+ *
+ * Invalid and double frees are reported on stderr and are never passed to
+ * the libc, which would abort or corrupt the heap
+ *
+ * Internals:
+ *  - The real functions are resolved with dlsym(RTLD_NEXT, ...). While they
+ *    are being resolved, allocations are served from a static bootstrap
+ *    buffer
+ *  - A per-thread reentrancy guard lets calls made from inside a hook (for
+ *    example, musl's calloc calling malloc) go straight to the libc without
+ *    being tracked.
+ *  - Output uses write(2) through fmt.h, never stdio
+ *
+ * The report ends with a fixed-format line read by scripts/run_tests.sh:
+ * @code
+ * LEAK SUMMARY: leaked_blocks=N leaked_bytes=N double_free=N invalid_free=N
+ * @endcode
+ *
+ * Usage:
+ * @code
+ * LD_PRELOAD=./build/dl_hook.so ./program
+ * @endcode
+ *
+ * @note Not thread-safe yet: the table is not protected by a lock
  */
 
 #define _GNU_SOURCE
 #include "fmt.h"
+#include "table.h"
 #include "types.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -16,6 +49,10 @@
 
 #define BUF_SIZE KiB(1)
 #define TABLE_SIZE KiB(4)
+
+// Invalid free counters. Read by destructor
+static u64 double_free_count = 0;
+static u64 invalid_free_count = 0;
 
 /********************** REAL POINTERS *********************************/
 
@@ -66,66 +103,6 @@ static void *bootstrap_alloc(size_t size) {
 // malloc --> reads guard -> __tls_get_addr -> malloc -> reads guards --> ...
 static __thread int in_hook __attribute__((tls_model("initial-exec")));
 
-/********************** BLOCK TRACKING *********************************/
-
-/* Enum to determine block state. Freed, live and empty blocks are
- * differentiated */
-typedef enum { BLOCK_EMPTY = 0, BLOCK_LIVE, BLOCK_FREED } BlockState;
-
-/* Struct for memory tracking */
-typedef struct {
-  void *mem_ptr;
-  size_t mem_size;
-  BlockState state;
-} MemBlock;
-
-/* Static global array of 4096 positions */
-static MemBlock mem_blocks[TABLE_SIZE];
-
-// Invalid free counters. Read by destructor
-static u64 double_free_count = 0;
-static u64 invalid_free_count = 0;
-
-static void block_insert(void *ptr, size_t size) {
-  MemBlock *empty = NULL;
-  MemBlock *freed = NULL;
-
-  for (size_t i = 0; i < TABLE_SIZE; i++) {
-    MemBlock *b = &mem_blocks[i];
-
-    if (b->state != BLOCK_EMPTY && b->mem_ptr == ptr) {
-      /* libc reused freed address we can reactivate */
-      b->state = BLOCK_LIVE;
-      b->mem_size = size;
-      return;
-    }
-
-    if (b->state == BLOCK_EMPTY && empty == NULL) {
-      empty = b;
-    } else if (b->state == BLOCK_FREED && freed == NULL) {
-      freed = b;
-    }
-  }
-
-  MemBlock *slot = (empty != NULL) ? empty : freed;
-  if (slot == NULL) {
-    return; /* array is full */
-  }
-
-  slot->mem_ptr = ptr;
-  slot->mem_size = size;
-  slot->state = BLOCK_LIVE;
-}
-
-static MemBlock *block_find(void *ptr) {
-  for (size_t i = 0; i < TABLE_SIZE; i++) {
-    if (mem_blocks[i].state != BLOCK_EMPTY && mem_blocks[i].mem_ptr == ptr) {
-      return &mem_blocks[i];
-    }
-  }
-  return NULL;
-}
-
 /********************** FUNCTION HOOKS *********************************/
 
 void *malloc(size_t size) {
@@ -143,7 +120,7 @@ void *malloc(size_t size) {
 
   void *p_return = p_malloc(size);
   if (p_return != NULL) {
-    block_insert(p_return, size);
+    table_insert(p_return, size);
   }
 
   // if p_return is NULL no need to handle error
@@ -173,7 +150,7 @@ void *calloc(size_t n, size_t bytes) {
 
   void *p_return = p_calloc(n, bytes);
   if (p_return != NULL) {
-    block_insert(p_return, n * bytes);
+    table_insert(p_return, n * bytes);
   }
 
   in_hook = 0;
@@ -195,29 +172,23 @@ void free(void *ptr) {
 
   in_hook = 1;
 
-  MemBlock *b = NULL;
-  for (size_t i = 0; i < TABLE_SIZE; i++) {
-    if (mem_blocks[i].state != BLOCK_EMPTY && mem_blocks[i].mem_ptr == ptr) {
-      b = &mem_blocks[i];
-      break;
-    }
-  }
+  HashEntry *e = table_find(ptr);
 
   Writer w;
   w_init(&w, STDERR_FILENO);
-  if (b == NULL) {
+  if (e == NULL) {
     /* invalid free */
     ++invalid_free_count;
     w_str(&w, "Invalid free of: ");
     w_hex(&w, (u64)(uintptr_t)(ptr));
     w_str(&w, "\n");
-  } else if (b->state == BLOCK_FREED) {
+  } else if (e->state == BLOCK_FREED) {
     ++double_free_count;
     w_str(&w, "Double free of: ");
-    w_hex(&w, (u64)(uintptr_t)(b->mem_ptr));
+    w_hex(&w, (u64)(uintptr_t)(e->key_ptr));
     w_str(&w, "\n");
   } else {
-    b->state = BLOCK_FREED;
+    table_mark_free(e);
     p_free(ptr);
   }
 
@@ -261,16 +232,16 @@ void *realloc(void *ptr, size_t new_size) {
   if (ptr == NULL) {
     new_ptr = p_realloc(NULL, new_size);
     if (new_ptr != NULL) {
-      block_insert(new_ptr, new_size);
+      table_insert(new_ptr, new_size);
     }
   } else {
-    MemBlock *b = block_find(ptr);
+    HashEntry *e = table_find(ptr);
 
-    if (b == NULL || b->state == BLOCK_FREED) {
+    if (e == NULL || e->state == BLOCK_FREED) {
       /* Inform */
       Writer w;
       w_init(&w, STDERR_FILENO);
-      if (b == NULL) {
+      if (e == NULL) {
         ++invalid_free_count;
         w_str(&w, "Invalid free of: ");
         w_hex(&w, (u64)(uintptr_t)(ptr));
@@ -278,19 +249,20 @@ void *realloc(void *ptr, size_t new_size) {
       } else {
         ++double_free_count;
         w_str(&w, "Double free of: ");
-        w_hex(&w, (u64)(uintptr_t)(b->mem_ptr));
+        w_hex(&w, (u64)(uintptr_t)(e->key_ptr));
         w_str(&w, "\n");
       }
       w_flush(&w);
     } else {
       new_ptr = p_realloc(ptr, new_size);
       if (new_ptr != NULL) {
-        b->state = BLOCK_FREED;
-        block_insert(new_ptr, new_size);
+        // NOTE: Order matters, table_insert could rehash and invalidate e
+        table_mark_free(e);
+        table_insert(new_ptr, new_size);
       } else {
         /* realloc(ptr, 0) frees the block */
         if (new_size == 0) {
-          b->state = BLOCK_FREED;
+          table_mark_free(e);
         }
       }
     }
@@ -310,12 +282,7 @@ __attribute__((destructor)) static void exit_program(void) {
   u64 leaked_bytes = 0;
 
   // LEAK SUMMARY: leaked_blocks=0 leaked_bytes=0 double_free=0 invalid_free=0
-  for (size_t i = 0; i < TABLE_SIZE; i++) {
-    if (mem_blocks[i].state == BLOCK_LIVE) {
-      ++leaked_blocks;
-      leaked_bytes += mem_blocks[i].mem_size;
-    }
-  }
+  table_leaks(&leaked_blocks, &leaked_bytes);
 
   w_str(&w, "LEAK SUMMARY: leaked_blocks=");
   w_dec(&w, leaked_blocks);
