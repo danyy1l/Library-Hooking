@@ -42,6 +42,7 @@
 #include "types.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,8 +52,15 @@
 #define TABLE_SIZE KiB(4)
 
 // Invalid free counters. Read by destructor
-static u64 double_free_count = 0;
-static u64 invalid_free_count = 0;
+static _Atomic u64 double_free_count = 0;
+static _Atomic u64 invalid_free_count = 0;
+
+/********************** RECURSION GUARD *********************************/
+
+// calloc internally calls malloc. without a guard, each calloc call gets
+// stored twice in the register. MUST be thread local, in the contrary it would:
+// malloc --> reads guard -> __tls_get_addr -> malloc -> reads guards --> ...
+static __thread int in_hook __attribute__((tls_model("initial-exec")));
 
 /********************** REAL POINTERS *********************************/
 
@@ -63,7 +71,15 @@ static void *(*p_calloc)(const size_t, const size_t);
 static void (*p_free)(void *);
 static void *(*p_realloc)(const void *, const size_t);
 
-__attribute__((constructor)) static void init_pointers(void) {
+/**
+ * @brief Initializes the detector when the library is loaded
+ *
+ * Resolves the real allocator functions with dlsym any
+ * allocation dlsym makes meanwhile is served from the bootstrap buffer.
+ * Then registers the fork handlers of the table, with the reentrancy guard
+ * set so that pthread_atfork's own allocations are not tracked.
+ */
+__attribute__((constructor)) static void detector_init(void) {
   if (p_malloc == NULL)
     p_malloc = dlsym(RTLD_NEXT, "malloc");
   if (p_calloc == NULL)
@@ -72,6 +88,10 @@ __attribute__((constructor)) static void init_pointers(void) {
     p_free = dlsym(RTLD_NEXT, "free");
   if (p_realloc == NULL)
     p_realloc = dlsym(RTLD_NEXT, "realloc");
+
+  in_hook = 1;
+  table_register_fork_handlers();
+  in_hook = 0;
 }
 
 /********************** STARTUP BUFFER *********************************/
@@ -95,13 +115,6 @@ static void *bootstrap_alloc(size_t size) {
   offset = start + size;
   return buffer + start;
 }
-
-/********************** RECURSION GUARD *********************************/
-
-// calloc internally calls malloc. without a guard, each calloc call gets
-// stored twice in the register. MUST be thread local, in the contrary it would:
-// malloc --> reads guard -> __tls_get_addr -> malloc -> reads guards --> ...
-static __thread int in_hook __attribute__((tls_model("initial-exec")));
 
 /********************** FUNCTION HOOKS *********************************/
 
@@ -172,24 +185,25 @@ void free(void *ptr) {
 
   in_hook = 1;
 
-  HashEntry *e = table_find(ptr);
-
   Writer w;
   w_init(&w, STDERR_FILENO);
-  if (e == NULL) {
-    /* invalid free */
-    ++invalid_free_count;
+
+  switch (table_remove(ptr, NULL)) {
+  case FREE_OK:
+    p_free(ptr);
+    break;
+  case FREE_INVALID:
+    atomic_fetch_add_explicit(&invalid_free_count, 1, memory_order_relaxed);
     w_str(&w, "Invalid free of: ");
     w_hex(&w, (u64)(uintptr_t)(ptr));
     w_str(&w, "\n");
-  } else if (e->state == BLOCK_FREED) {
-    ++double_free_count;
+    break;
+  case FREE_DOUBLE:
+    atomic_fetch_add_explicit(&double_free_count, 1, memory_order_relaxed);
     w_str(&w, "Double free of: ");
-    w_hex(&w, (u64)(uintptr_t)(e->key_ptr));
+    w_hex(&w, (u64)(uintptr_t)(ptr));
     w_str(&w, "\n");
-  } else {
-    table_mark_free(e);
-    p_free(ptr);
+    break;
   }
 
   w_flush(&w);
@@ -235,36 +249,40 @@ void *realloc(void *ptr, size_t new_size) {
       table_insert(new_ptr, new_size);
     }
   } else {
-    HashEntry *e = table_find(ptr);
+    size_t old_size;
+    FreeResult res = table_remove(ptr, &old_size);
 
-    if (e == NULL || e->state == BLOCK_FREED) {
-      /* Inform */
+    if (res == FREE_OK) {
+      new_ptr = p_realloc(ptr, new_size);
+
+      if (new_ptr != NULL) {
+        table_insert(new_ptr, new_size);
+      } else if (new_size != 0) {
+        /* failed, old entry still exists */
+        table_insert(ptr, old_size);
+      }
+    } else {
+
       Writer w;
       w_init(&w, STDERR_FILENO);
-      if (e == NULL) {
-        ++invalid_free_count;
+
+      switch (res) {
+      case FREE_INVALID:
+        atomic_fetch_add_explicit(&invalid_free_count, 1, memory_order_relaxed);
         w_str(&w, "Invalid free of: ");
         w_hex(&w, (u64)(uintptr_t)(ptr));
         w_str(&w, "\n");
-      } else {
-        ++double_free_count;
+        break;
+      case FREE_DOUBLE:
+        atomic_fetch_add_explicit(&double_free_count, 1, memory_order_relaxed);
         w_str(&w, "Double free of: ");
-        w_hex(&w, (u64)(uintptr_t)(e->key_ptr));
+        w_hex(&w, (u64)(uintptr_t)(ptr));
         w_str(&w, "\n");
+        break;
+      default:
+        break;
       }
       w_flush(&w);
-    } else {
-      new_ptr = p_realloc(ptr, new_size);
-      if (new_ptr != NULL) {
-        // NOTE: Order matters, table_insert could rehash and invalidate e
-        table_mark_free(e);
-        table_insert(new_ptr, new_size);
-      } else {
-        /* realloc(ptr, 0) frees the block */
-        if (new_size == 0) {
-          table_mark_free(e);
-        }
-      }
     }
   }
 
