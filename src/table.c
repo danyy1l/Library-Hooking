@@ -1,8 +1,10 @@
 #include "table.h"
 #include "types.h"
+#include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 /* Conditional define for testing, usually it would make more sense to just
@@ -17,20 +19,42 @@ _Static_assert(TABLE_INIT_CAP >= 2 &&
                "TABLE_INIT_CAP must be a power of 2(>=2)");
 
 typedef struct {
-  HashEntry *entries; /**< Slot array, allocated with mmap */
-  size_t capacity;    /**< Number of slots (power of 2) */
-  size_t live;        /**< Slots in BLOCK_LIVE state */
-  size_t tombstones;  /**< Slots in BLOCK_FREED state */
-  u32 shift;          /**< 64 - log2(capacity), selects top bits of hash */
+  HashEntry *entries;   /**< Slot array, allocated with mmap */
+  size_t capacity;      /**< Number of slots (power of 2) */
+  size_t live;          /**< Slots in BLOCK_LIVE state */
+  size_t tombstones;    /**< Slots in BLOCK_FREED state */
+  u32 shift;            /**< 64 - log2(capacity), selects top bits of hash */
+  pthread_mutex_t lock; /**< MutEx, prevents race conditions */
 } HashTable;
 
-/* Static storage starts zeroed */
-static HashTable mem_table;
+/* Static storage starts zeroed
+ * lock MUST be initialized statically bc hooks can exec BEFORE constructor
+ * if pthread_mutex_init was used, first malloc's would acces
+ * unprotected hashtable because mutex wouldnt be initialized
+ */
+static HashTable mem_table = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 /* Standard Fibonacci hashing, constant is 2^64 / phi */
 static size_t hash_ptr(void *ptr, u32 shift) {
   uintptr_t k = (uintptr_t)ptr;
   return (size_t)((k * 0x9e3779b97f4a7c15ULL) >> shift);
+}
+
+/**
+ * Registered by table_register_fork_handlers().
+ *  - fork_prepare: runs in the parent right before fork(). Takes the lock,
+ *    waiting for any thread in the middle of a table operation
+ *  - fork_parent: runs in the parent after fork(). Releases the lock
+ *  - fork_child: runs in the child after fork(). Re-initializes the lock
+ *    instead of unlocking it: the child's only thread is not the one that
+ *    took it, and POSIX does not guarantee that unlocking is valid then
+ */
+static void fork_prepare(void) { pthread_mutex_lock(&mem_table.lock); }
+static void fork_parent(void) { pthread_mutex_unlock(&mem_table.lock); }
+static void fork_child(void) { pthread_mutex_init(&mem_table.lock, NULL); }
+
+HIDDEN void table_register_fork_handlers(void) {
+  pthread_atfork(fork_prepare, fork_parent, fork_child);
 }
 
 /**
@@ -62,6 +86,11 @@ static bool table_resize(size_t new_cap) {
     return false;
   }
 
+  /* table_resize does not take mutex
+   * This function is called by the rest of the implementation,
+   * so it is its caller's need to lock it
+   */
+
   u32 shift = 64 - __builtin_ctzll(new_cap);
   if (mem_table.entries != NULL) {
     for (size_t i = 0; i < mem_table.capacity; i++) {
@@ -88,7 +117,7 @@ static bool table_resize(size_t new_cap) {
   return true;
 }
 
-HIDDEN HashEntry *table_find(void *ptr) {
+static HashEntry *lookup(void *ptr) {
   if (mem_table.entries == NULL)
     return NULL;
 
@@ -111,9 +140,11 @@ HIDDEN HashEntry *table_find(void *ptr) {
 }
 
 HIDDEN void table_insert(void *ptr, size_t size) {
+  pthread_mutex_lock(&mem_table.lock);
   if (mem_table.entries == NULL) {
     if (!table_resize(TABLE_INIT_CAP)) {
       static const char msg[] = "ERROR: cannot create table. Aborting...\n";
+      pthread_mutex_unlock(&mem_table.lock);
       write(STDERR_FILENO, msg, sizeof(msg) - 1);
       abort();
     }
@@ -129,6 +160,7 @@ HIDDEN void table_insert(void *ptr, size_t size) {
     if (!table_resize(new_cap) &&
         (mem_table.live + mem_table.tombstones == mem_table.capacity)) {
       static const char msg[] = "ERROR: cannot grow table. Aborting...\n";
+      pthread_mutex_unlock(&mem_table.lock);
       write(STDERR_FILENO, msg, sizeof(msg) - 1);
       abort();
     }
@@ -154,6 +186,7 @@ HIDDEN void table_insert(void *ptr, size_t size) {
 
       target->state = BLOCK_LIVE;
       target->mem_size = size;
+      pthread_mutex_unlock(&mem_table.lock);
       return;
     }
 
@@ -171,6 +204,7 @@ HIDDEN void table_insert(void *ptr, size_t size) {
     static const char msg[] =
         "ERROR: table is full and cannot grow. Aborting...\n";
     write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    pthread_mutex_unlock(&mem_table.lock);
     abort();
   }
 
@@ -182,15 +216,35 @@ HIDDEN void table_insert(void *ptr, size_t size) {
   dest->key_ptr = ptr;
   dest->mem_size = size;
   dest->state = BLOCK_LIVE;
+  pthread_mutex_unlock(&mem_table.lock);
 }
 
-HIDDEN void table_mark_free(HashEntry *e) {
-  e->state = BLOCK_FREED;
-  mem_table.live--;
-  mem_table.tombstones++;
+HIDDEN FreeResult table_remove(void *ptr, size_t *old_size) {
+  pthread_mutex_lock(&mem_table.lock);
+
+  HashEntry *target = lookup(ptr);
+  FreeResult result = FREE_OK;
+
+  if (target == NULL) {
+    result = FREE_INVALID;
+  } else if (target->state == BLOCK_LIVE) {
+    if (old_size != NULL) {
+      (*old_size) = target->mem_size;
+    }
+
+    target->state = BLOCK_FREED;
+    mem_table.live--;
+    mem_table.tombstones++;
+  } else {
+    result = FREE_DOUBLE;
+  }
+
+  pthread_mutex_unlock(&mem_table.lock);
+  return result;
 }
 
 HIDDEN void table_leaks(u64 *blocks, u64 *bytes) {
+  pthread_mutex_lock(&mem_table.lock);
   (*blocks) = 0;
   (*bytes) = 0;
 
@@ -201,4 +255,5 @@ HIDDEN void table_leaks(u64 *blocks, u64 *bytes) {
       (*bytes) += e->mem_size;
     }
   }
+  pthread_mutex_unlock(&mem_table.lock);
 }

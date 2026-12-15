@@ -30,18 +30,34 @@ typedef struct {
   BlockState state; /**< Current state of the slot */
 } HashEntry;
 
+/**
+ * Result of table_remove(). The lookup, the classification and the state
+ * change happen under a single lock, so no other thread can modify the
+ * entry in between.
+ */
+typedef enum {
+  FREE_OK,     /**< Block was live: now marked as freed */
+  FREE_DOUBLE, /**< Block was already freed (double free) */
+  FREE_INVALID /**< Pointer not in the table (invalid free) */
+} FreeResult;
 /**@}*/
 
 /** @name Table operations
  **@{*/
 
 /**
- * @brief Looks up the entry of a pointer.
- * @param ptr Address to look up.
- * @return The entry (BLOCK_LIVE or BLOCK_FREED), or NULL if the pointer
- *         is not in the table.
+ * @brief Registers pthread_atfork handlers for the table lock
+ *
+ * fork() copies the whole address space but only the calling thread. If
+ * another thread held the table lock at that moment, the child would
+ * inherit it locked with no thread left to release it, and its first
+ * malloc would block forever. The handlers take the lock just before the
+ * fork, so the copy is consistent, and leave it free in both processes.
+ *
+ * Call once, from the detectors constructor, with the reentrancy guard
+ * set: pthread_atfork may allocate memory
  */
-HIDDEN HashEntry *table_find(void *ptr);
+HIDDEN void table_register_fork_handlers(void);
 
 /**
  * @brief Registers a block as live.
@@ -55,10 +71,18 @@ HIDDEN HashEntry *table_find(void *ptr);
 HIDDEN void table_insert(void *ptr, size_t size);
 
 /**
- * @brief Marks a live block as freed and updates the counters.
- * @param e Entry returned by table_find(); must be BLOCK_LIVE.
+ * @brief Marks a block as freed, classifying the free.
+ *
+ * Looks up @p ptr and, if its entry is live, turns it into a tombstone
+ * and updates the counters.
+ *
+ * @param ptr Pointer passed to free().
+ * @param[out] old_size Size of the freed block, written only on FREE_OK.
+ *                      May be NULL.
+ * @return FREE_OK if the block was live, FREE_DOUBLE if it was already
+ *         freed, FREE_INVALID if the pointer is not in the table.
  */
-HIDDEN void table_mark_free(HashEntry *e);
+HIDDEN FreeResult table_remove(void *ptr, size_t *old_size);
 
 /**
  * @brief Counts the blocks still live (leaked at exit).
