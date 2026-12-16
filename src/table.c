@@ -139,8 +139,9 @@ static HashEntry *lookup(void *ptr) {
   return NULL;
 }
 
-HIDDEN void table_insert(void *ptr, size_t size) {
+HIDDEN void table_insert(void *ptr, size_t size, bool internal) {
   pthread_mutex_lock(&mem_table.lock);
+
   if (mem_table.entries == NULL) {
     if (!table_resize(TABLE_INIT_CAP)) {
       static const char msg[] = "ERROR: cannot create table. Aborting...\n";
@@ -216,6 +217,8 @@ HIDDEN void table_insert(void *ptr, size_t size) {
   dest->key_ptr = ptr;
   dest->mem_size = size;
   dest->state = BLOCK_LIVE;
+  dest->internal = internal;
+
   pthread_mutex_unlock(&mem_table.lock);
 }
 
@@ -250,7 +253,7 @@ HIDDEN void table_leaks(u64 *blocks, u64 *bytes) {
 
   for (size_t idx = 0; idx < mem_table.capacity; idx++) {
     const HashEntry *e = mem_table.entries + idx;
-    if (e->state == BLOCK_LIVE) {
+    if (e->state == BLOCK_LIVE && !e->internal) {
       (*blocks)++;
       (*bytes) += e->mem_size;
     }

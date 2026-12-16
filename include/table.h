@@ -28,6 +28,7 @@ typedef struct {
   void *key_ptr;    /**< Address returned by the allocator (hash key) */
   size_t mem_size;  /**< Size requested by the program, in bytes */
   BlockState state; /**< Current state of the slot */
+  bool internal;    /**< Allocated by the dynamic linker: not reported */
 } HashEntry;
 
 /**
@@ -65,10 +66,13 @@ HIDDEN void table_register_fork_handlers(void);
  * If the table already has an entry for @p ptr (the allocator reused a
  * freed address), that entry is reactivated instead of adding a new one.
  *
- * @param ptr  Address returned by the allocator.
- * @param size Size of the block, in bytes.
+ * @param ptr      Address returned by the allocator.
+ * @param size     Size of the block, in bytes.
+ * @param internal true if the dynamic linker made the allocation (e.g. the
+ *                 TLS of a new thread). Internal blocks are tracked so that
+ *                 their free works, but are not reported as leaks.
  */
-HIDDEN void table_insert(void *ptr, size_t size);
+HIDDEN void table_insert(void *ptr, size_t size, bool internal);
 
 /**
  * @brief Marks a block as freed, classifying the free.

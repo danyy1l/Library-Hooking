@@ -32,8 +32,6 @@
  * @code
  * LD_PRELOAD=./build/dl_hook.so ./program
  * @endcode
- *
- * @note Not thread-safe yet: the table is not protected by a lock
  */
 
 #define _GNU_SOURCE
@@ -42,6 +40,7 @@
 #include "types.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <link.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -114,6 +113,63 @@ static void resolve(void) {
   }
 }
 
+/******************** DYNAMIC LINKER RANGE *****************************/
+
+/**
+ * When a pthread is created it needs its own copy of TLS vars of the program
+ * glibc saves then in thread stack, reserved with mmap
+ * Each thread also has a pointer table saying where its copy of each lib is
+ * (DTV). DTV is reserved with CALLOC! so it gets registered by the hook
+ *
+ * but glibc doesnt free its stack and saves it in cache to reuse in next
+ * pthread_create call
+ *
+ * The opted solution is finding these DTV and filtering them from the detector
+ */
+
+/* Address range [ld_start, ld_end) of dyamic linker ld-linux
+ * Filled once by detector_init. Stays 0 on musl as it has no ld-linux
+ */
+static uintptr_t ld_start, ld_end;
+
+/* dl_iterate_phdr callback -> records the PT_LOAD segments of ld-linux */
+static int find_ld(struct dl_phdr_info *info, size_t size, void *data) {
+  (void)size;
+  (void)data;
+
+  if (strstr(info->dlpi_name, "/ld-linux") == NULL) {
+    return 0; /* not dynamic linker */
+  }
+
+  for (i32 i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD) {
+      continue;
+    }
+
+    uintptr_t start = info->dlpi_addr + ph->p_vaddr;
+    uintptr_t end = start + ph->p_memsz;
+    if (ld_start == 0 || start < ld_start) {
+      ld_start = start;
+    }
+
+    if (end > ld_end) {
+      ld_end = end;
+    }
+  }
+
+  return 1; /* found -> stop */
+}
+
+/* true if the hook was called from the dynamic linker (e.g. the TLS of a
+ * new thread). Must be a macro: __builtin_return_address(0) refers to the
+ * function it is written in, which has to be the hook itself */
+#define FROM_LD()                                                              \
+  ((uintptr_t)__builtin_return_address(0) >= ld_start &&                       \
+   (uintptr_t)__builtin_return_address(0) < ld_end)
+
+/********************** CONSTRUCTOR *********************************/
+
 /**
  * @brief Initializes the detector when the library is loaded
  *
@@ -126,6 +182,7 @@ __attribute__((constructor)) static void detector_init(void) {
   resolve();
 
   in_hook = 1;
+  dl_iterate_phdr(find_ld, NULL);
   table_register_fork_handlers();
   in_hook = 0;
 }
@@ -170,7 +227,7 @@ void *malloc(size_t size) {
 
   void *p_return = p_malloc(size);
   if (p_return != NULL) {
-    table_insert(p_return, size);
+    table_insert(p_return, size, FROM_LD());
   }
 
   // if p_return is NULL no need to handle error
@@ -201,7 +258,7 @@ void *calloc(size_t n, size_t bytes) {
 
   void *p_return = p_calloc(n, bytes);
   if (p_return != NULL) {
-    table_insert(p_return, n * bytes);
+    table_insert(p_return, n * bytes, FROM_LD());
   }
 
   in_hook = 0;
@@ -295,7 +352,7 @@ void *realloc(void *ptr, size_t new_size) {
   if (ptr == NULL) {
     new_ptr = p_realloc(NULL, new_size);
     if (new_ptr != NULL) {
-      table_insert(new_ptr, new_size);
+      table_insert(new_ptr, new_size, FROM_LD());
     }
   } else {
     size_t old_size;
@@ -305,10 +362,10 @@ void *realloc(void *ptr, size_t new_size) {
       new_ptr = p_realloc(ptr, new_size);
 
       if (new_ptr != NULL) {
-        table_insert(new_ptr, new_size);
+        table_insert(new_ptr, new_size, FROM_LD());
       } else if (new_size != 0) {
         /* failed, old entry still exists */
-        table_insert(ptr, old_size);
+        table_insert(ptr, old_size, FROM_LD());
       }
     } else {
 
