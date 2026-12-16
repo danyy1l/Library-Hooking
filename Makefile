@@ -42,6 +42,10 @@ $(BUILD)/unit/test_fmt: unit/test_fmt.c src/fmt.c $(HDRS)
 test: $(LIB) tests
 	./scripts/run_tests.sh $(LIB) $(BUILD)/tests
 
+$(BUILD)/early.so: unit/early.c
+	@mkdir -p $(@D)
+	$(CC) $(WARN) -O2 -fPIC -shared -o $@ $<
+
 clean:
 	-rm -rf $(BUILD)
 
