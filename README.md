@@ -88,15 +88,6 @@ TIMEOUT=10 make test
 | `test_concurrency` | Eight threads allocating and freeing at once |
 | `test_fork` | `fork` while another thread holds the table lock |
 
-The hash table also has a differential unit test that runs millions of random
-operations against a trivial reference model:
-
-```sh
-gcc -Iinclude -std=gnu11 -O2 -DTABLE_INIT_CAP=8 \
-    -o build/test_table unit/test_table.c src/table.c
-./build/test_table
-```
-
 ## How it works
 
 - **Interposition.** The dynamic linker resolves `malloc` and the other
@@ -134,13 +125,26 @@ gcc -Iinclude -std=gnu11 -O2 -DTABLE_INIT_CAP=8 \
   blocks still referenced from global variables.
 - The report does not show where each leaked block was allocated.
 
+## Roadmap
+
+Planned, not implemented yet:
+
+- Interception of the aligned allocation family (`posix_memalign`,
+  `aligned_alloc`, `memalign`, `valloc`, `pvalloc`), `reallocarray` and
+  `malloc_usable_size`.
+- Call-site attribution: record where each block was allocated and show it
+  in the report as `object+offset`, resolvable with `addr2line`.
+- Differential unit test for the hash table against a reference model.
+- Full stack traces for leaks and invalid frees.
+- Reachability scan at exit (globals, stacks and heap), to separate
+  unreachable blocks from blocks still referenced, as Valgrind does.
+
 ## Project layout
 
 ```
 include/    headers (types, formatter, hash table)
 src/        dl_hook.c (hooks), table.c (hash table), fmt.c (formatter)
 tests/      integration tests, run with the detector preloaded
-unit/       unit tests and helper libraries
 scripts/    run_tests.sh
 build/      build output (not versioned)
 ```
