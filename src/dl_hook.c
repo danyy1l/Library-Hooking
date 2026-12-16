@@ -42,6 +42,7 @@
 #include "types.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -49,7 +50,6 @@
 #include <unistd.h>
 
 #define BUF_SIZE KiB(1)
-#define TABLE_SIZE KiB(4)
 
 // Invalid free counters. Read by destructor
 static _Atomic u64 double_free_count = 0;
@@ -66,10 +66,53 @@ static __thread int in_hook __attribute__((tls_model("initial-exec")));
 
 // As static limits scope to the module, its needed for malloc's address
 // to be inaccessible from the outside (thus hooking is forced)
-static void *(*p_malloc)(const size_t);
-static void *(*p_calloc)(const size_t, const size_t);
+static void *(*p_malloc)(size_t);
+static void *(*p_calloc)(size_t, size_t);
 static void (*p_free)(void *);
-static void *(*p_realloc)(const void *, const size_t);
+static void *(*p_realloc)(void *, size_t);
+
+enum { INIT_NONE = 0, INIT_RUNNING, INIT_DONE };
+static _Atomic i32 init_state; /* INIT_NONE on startup */
+
+/* Marks the thread it is resolving to recognize when dlsym
+ * reentres a hook from the same thread
+ */
+static __thread i32 resolving __attribute__((tls_model("initial-exec")));
+
+static void resolve(void) {
+  if (init_state == INIT_DONE) {
+    return;
+  }
+
+  i32 expected = INIT_NONE;
+  if (atomic_compare_exchange_strong(&init_state, &expected, INIT_RUNNING)) {
+    /* this thread won */
+    resolving = 1;
+    if (p_malloc == NULL)
+      p_malloc = dlsym(RTLD_NEXT, "malloc");
+    if (p_calloc == NULL)
+      p_calloc = dlsym(RTLD_NEXT, "calloc");
+    if (p_free == NULL)
+      p_free = dlsym(RTLD_NEXT, "free");
+    if (p_realloc == NULL)
+      p_realloc = dlsym(RTLD_NEXT, "realloc");
+
+    atomic_store(&init_state, INIT_DONE);
+    resolving = 0;
+    return;
+  }
+
+  if (resolving == 1) {
+    /* if cant set state but this thread is the one resolving just return,
+       the thread called from inside dlsym (return and use startup buffer)*/
+    return;
+  } else {
+    /* another thread is resolving, wait until inti_state == INIT_DONE */
+    while (init_state != INIT_DONE) {
+      sched_yield();
+    }
+  }
+}
 
 /**
  * @brief Initializes the detector when the library is loaded
@@ -80,14 +123,7 @@ static void *(*p_realloc)(const void *, const size_t);
  * set so that pthread_atfork's own allocations are not tracked.
  */
 __attribute__((constructor)) static void detector_init(void) {
-  if (p_malloc == NULL)
-    p_malloc = dlsym(RTLD_NEXT, "malloc");
-  if (p_calloc == NULL)
-    p_calloc = dlsym(RTLD_NEXT, "calloc");
-  if (p_free == NULL)
-    p_free = dlsym(RTLD_NEXT, "free");
-  if (p_realloc == NULL)
-    p_realloc = dlsym(RTLD_NEXT, "realloc");
+  resolve();
 
   in_hook = 1;
   table_register_fork_handlers();
@@ -119,10 +155,11 @@ static void *bootstrap_alloc(size_t size) {
 /********************** FUNCTION HOOKS *********************************/
 
 void *malloc(size_t size) {
-  /* dlsym patch: if p_malloc = NULL, it means dlsym is trying to allocate mem,
-   * we point it to the static memory and return */
-  if (p_malloc == NULL) {
-    return bootstrap_alloc(size);
+  if (init_state != INIT_DONE) {
+    resolve();
+    if (init_state != INIT_DONE) {
+      return bootstrap_alloc(size); /* reentry from dlsym */
+    }
   }
 
   if (in_hook) {
@@ -144,15 +181,16 @@ void *malloc(size_t size) {
 }
 
 void *calloc(size_t n, size_t bytes) {
-  /* dlsym patch: if p_calloc = NULL, it means dlsym is trying to allocate mem,
-   * we point it to the static memory and return */
-  if (p_calloc == NULL) {
-    if (bytes != 0 && n > SIZE_MAX / bytes) {
-      errno = ENOMEM; // n * bytes overflows
-      return NULL;
+  if (init_state != INIT_DONE) {
+    resolve();
+    if (init_state != INIT_DONE) {
+      /* re-entry from dlsym: serve from the bootstrap buffer */
+      if (bytes != 0 && n > SIZE_MAX / bytes) {
+        errno = ENOMEM; /* n * bytes overflows */
+        return NULL;
+      }
+      return bootstrap_alloc(n * bytes);
     }
-
-    return bootstrap_alloc(n * bytes);
   }
 
   if (in_hook) {
@@ -177,6 +215,13 @@ void free(void *ptr) {
   /* dlsym patch: if the ptr belongs to the static memory, we do nothing */
   if (ptr >= (void *)buffer && ptr < (void *)(buffer + sizeof(buffer)))
     return;
+
+  if (init_state != INIT_DONE) {
+    resolve();
+    if (init_state != INIT_DONE) {
+      return; /* re-entry from dlsym: p_free is not available yet */
+    }
+  }
 
   if (in_hook) {
     p_free(ptr);
@@ -211,12 +256,16 @@ void free(void *ptr) {
 }
 
 void *realloc(void *ptr, size_t new_size) {
-  if (p_realloc == NULL) {
-    if (ptr == NULL) {
-      return bootstrap_alloc(new_size);
+  if (init_state != INIT_DONE) {
+    resolve();
+    if (init_state != INIT_DONE) {
+      /* re-entry from dlsym */
+      if (ptr == NULL) {
+        return bootstrap_alloc(new_size);
+      }
+      errno = ENOMEM;
+      return NULL;
     }
-    errno = ENOMEM;
-    return NULL;
   }
 
   /* block is in startup buffer -> move to libc block */
